@@ -8,14 +8,13 @@ from discord.ext import tasks
 from dotenv import load_dotenv
 
 from datetime import timedelta
-from market import Market, MarketError, market_of, session_open, trade_block_reason
+from market import PERIODS, Market, MarketError, market_of, session_open, trade_block_reason
 from store import Store, StoreError, alert_hit
 
 load_dotenv()
 RED, BLUE, GRAY = 0xD03B3B, 0x2A78D6, 0x898781  # 상승, 하락, 보합
 NO_PING = discord.AllowedMentions.none()
-PERIODS = [app_commands.Choice(name=n, value=v) for n, v in
-           (("1개월", "1mo"), ("3개월", "3mo"), ("6개월", "6mo"), ("1년", "1y"))]
+PERIOD_CHOICES = [app_commands.Choice(name=p, value=p) for p in PERIODS]
 
 
 def money(value, currency="KRW"):
@@ -47,6 +46,7 @@ class StockBot(discord.Client):
         self.tree = app_commands.CommandTree(self)
 
     async def setup_hook(self):
+        self.add_dynamic_items(ChartButton)  # 봇을 다시 켜도 예전 메시지의 버튼이 동작
         refresh_listing.start()
         alert_loop.start()
         synced = await self.tree.sync()
@@ -70,14 +70,9 @@ async def unit_krw(quote):
 
 
 # ---------- 시세 ----------
-@tree.command(name="시세", description="현재가와 차트를 보여줍니다")
-@app_commands.rename(stock="종목", period="기간")
-@app_commands.describe(stock="종목명, 종목코드, 미국 티커", period="차트 기간 (기본 3개월)")
-@app_commands.choices(period=PERIODS)
-@app_commands.autocomplete(stock=stock_choices)
-async def price(i: discord.Interaction, stock: str, period: str = "3mo"):
-    await i.response.defer()
-    q = await bot.market.quote(bot.market.resolve(stock).symbol)
+async def price_message(symbol, period):
+    """시세 메시지의 (embed, 첨부 파일 목록, 버튼)을 만듭니다."""
+    q = await bot.market.quote(symbol)
     arrow = "▲" if q.change > 0 else "▼" if q.change < 0 else "―"
     embed = discord.Embed(
         title=f"{q.name} ({q.symbol})", color=tone(q.change),
@@ -88,13 +83,49 @@ async def price(i: discord.Interaction, stock: str, period: str = "3mo"):
     embed.add_field(name="거래량", value=f"{q.volume:,}")
     embed.set_footer(text="Yahoo Finance · 시세가 지연될 수 있어요 · 가격 기준 시각")
     embed.timestamp = q.time
+    files = []
     try:
-        image = await bot.market.chart(q.symbol, period)
+        image, pct = await bot.market.chart(q.symbol, period, q.prev_close)
+        embed.add_field(name=f"{period} 등락률", value=f"{pct:+.2f}%")
+        embed.set_image(url="attachment://chart.png")
+        files.append(discord.File(image, "chart.png"))
     except MarketError:
-        await i.followup.send(embed=embed)  # 차트만 실패하면 시세라도 보여줌
-        return
-    embed.set_image(url="attachment://chart.png")
-    await i.followup.send(embed=embed, file=discord.File(image, "chart.png"))
+        embed.add_field(name="차트", value="차트를 불러오지 못했어요. 잠시 후 버튼을 다시 눌러 주세요.")
+    view = discord.ui.View(timeout=None)
+    for p in PERIODS:
+        view.add_item(ChartButton(q.symbol, p, selected=p == period))
+    return embed, files, view
+
+
+class ChartButton(discord.ui.DynamicItem[discord.ui.Button],
+                  template=r"chart:(?P<symbol>[A-Z0-9.\-]+):(?P<period>1일|1주|1개월|1년)"):
+    def __init__(self, symbol, period, selected=False):
+        self.symbol, self.period = symbol, period
+        style = discord.ButtonStyle.primary if selected else discord.ButtonStyle.secondary
+        super().__init__(discord.ui.Button(label=period, style=style, custom_id=f"chart:{symbol}:{period}"))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["symbol"], match["period"])
+
+    async def callback(self, i):
+        await i.response.defer()
+        try:
+            embed, files, view = await price_message(self.symbol, self.period)
+            await i.edit_original_response(embed=embed, attachments=files, view=view)
+        except MarketError as e:
+            await i.followup.send(str(e), ephemeral=True)
+
+
+@tree.command(name="시세", description="현재가와 차트를 보여줍니다")
+@app_commands.rename(stock="종목", period="기간")
+@app_commands.describe(stock="종목명, 별명(삼전, 엔비), 종목코드, 미국 티커", period="차트 기간 (기본 1일)")
+@app_commands.choices(period=PERIOD_CHOICES)
+@app_commands.autocomplete(stock=stock_choices)
+async def price(i: discord.Interaction, stock: str, period: str = "1일"):
+    await i.response.defer()
+    embed, files, view = await price_message(bot.market.resolve(stock).symbol, period)
+    await i.followup.send(embed=embed, files=files, view=view)
 
 
 # ---------- 모의투자 ----------
@@ -123,7 +154,7 @@ async def trade(i, stock, qty_text, buying):
 @tree.command(name="매수", description="모의투자: 가상 머니로 주식을 삽니다")
 @app_commands.guild_only()
 @app_commands.rename(stock="종목", qty="수량")
-@app_commands.describe(stock="종목명, 종목코드, 미국 티커", qty="숫자 또는 '전부'")
+@app_commands.describe(stock="종목명, 별명(삼전, 엔비), 종목코드, 미국 티커", qty="숫자 또는 '전부'")
 @app_commands.autocomplete(stock=stock_choices)
 async def buy(i: discord.Interaction, stock: str, qty: str):
     await trade(i, stock, qty, True)
@@ -146,7 +177,7 @@ async def sell(i: discord.Interaction, stock: str, qty: str):
 
 
 async def value_holdings(rows):
-    """[(보유 종목, 원화 평가액)]과 시세를 못 받은 종목 수. 못 받은 종목은 매입가로 계산합니다."""
+    """[(보유 종목, 원화 평가액, 시세 성공 여부)]. 시세를 못 받은 종목은 매입가로 계산합니다."""
     quotes = await bot.market.quotes(r["symbol"] for r in rows)
     fx = None
     if any(market_of(r["symbol"]) == "US" for r in rows):
@@ -154,41 +185,62 @@ async def value_holdings(rows):
             fx = await bot.market.fx()
         except MarketError:
             pass
-    out, missing = [], set()
+    out = []
     for r in rows:
         q = quotes.get(r["symbol"])
         rate = 1 if market_of(r["symbol"]) == "KR" else fx
-        if q and rate:
-            out.append((r, int(q.price * rate * r["qty"])))
-        else:
-            missing.add(r["symbol"])
-            out.append((r, r["cost"]))
-    return out, len(missing)
+        ok = bool(q and rate)
+        out.append((r, int(q.price * rate * r["qty"]) if ok else r["cost"], ok))
+    return out
 
 
-@tree.command(name="잔고", description="모의투자: 현금과 보유 종목을 보여줍니다")
+def missing_note(valued):
+    missing = len({r["symbol"] for r, _, ok in valued if not ok})
+    return f"{missing}종목은 시세를 받지 못해 매입가로 계산했어요" if missing else None
+
+
+async def send_portfolio(i, member, wallet):
+    valued = await value_holdings(bot.store.holdings(i.guild_id, member.id))
+    valued.sort(key=lambda v: v[1], reverse=True)
+    total = wallet["cash"] + sum(v for _, v, _ in valued)
+    profit = total - wallet["start"]
+    lines = []
+    for r, value, ok in valued[:20]:
+        gain = value - r["cost"]
+        pct = gain / r["cost"] * 100 if r["cost"] else 0
+        mark = "🔴" if gain > 0 else "🔵" if gain < 0 else "⚪"
+        rate = f"{mark} **{pct:+.2f}%** ({signed(gain)})" if ok else "⚪ 시세 없음"
+        lines.append(f"**{r['name'][:40]}** {rate}\n"
+                     f"└ {r['qty']:,}주 · {money(value)} · 비중 {value / total * 100 if total else 0:.1f}%")
+    if len(valued) > 20:
+        lines.append(f"외 {len(valued) - 20}종목")
+    embed = discord.Embed(title=f"{member.display_name}님의 포트폴리오", color=tone(profit),
+                          description="\n".join(lines) or "보유한 종목이 없어요. `/매수`로 시작해 보세요.")
+    embed.add_field(name="총수익률", value=f"{profit / wallet['start'] * 100:+.2f}% ({signed(profit)})")
+    embed.add_field(name="총자산", value=money(total))
+    embed.add_field(name="현금", value=money(wallet["cash"]))
+    embed.set_footer(text=missing_note(valued))
+    await i.followup.send(embed=embed)
+
+
+@tree.command(name="잔고", description="모의투자: 내 현금과 종목별 수익률")
 @app_commands.guild_only()
 async def balance(i: discord.Interaction):
     await i.response.defer()
-    wallet = bot.store.wallet(i.guild_id, i.user.id)
-    valued, missing = await value_holdings(bot.store.holdings(i.guild_id, i.user.id))
-    total = wallet["cash"] + sum(v for _, v in valued)
-    profit = total - wallet["start"]
-    lines = []
-    for r, value in valued[:20]:
-        gain = value - r["cost"]
-        pct = gain / r["cost"] * 100 if r["cost"] else 0
-        lines.append(f"**{r['name'][:40]}** {r['qty']:,}주 · {money(value)}\n└ {signed(gain)} ({pct:+.2f}%)")
-    if len(valued) > 20:
-        lines.append(f"외 {len(valued) - 20}종목")
-    embed = discord.Embed(title=f"{i.user.display_name}님의 잔고", color=tone(profit),
-                          description="\n".join(lines) or "보유한 종목이 없어요. `/매수`로 시작해 보세요.")
-    embed.add_field(name="총자산", value=money(total))
-    embed.add_field(name="현금", value=money(wallet["cash"]))
-    embed.add_field(name="총손익", value=f"{signed(profit)} ({profit / wallet['start'] * 100:+.2f}%)")
-    if missing:
-        embed.set_footer(text=f"{missing}종목은 시세를 받지 못해 매입가로 계산했어요")
-    await i.followup.send(embed=embed)
+    await send_portfolio(i, i.user, bot.store.wallet(i.guild_id, i.user.id))
+
+
+@tree.command(name="포트폴리오", description="모의투자: 다른 참여자의 종목별 수익률")
+@app_commands.guild_only()
+@app_commands.rename(member="참여자")
+@app_commands.describe(member="볼 사람 (비우면 나)")
+async def portfolio(i: discord.Interaction, member: discord.Member | None = None):
+    await i.response.defer()
+    member = member or i.user
+    wallet = bot.store.find_wallet(i.guild_id, member.id)
+    if wallet is None:
+        raise StoreError(f"{member.display_name}님은 아직 모의투자에 참여하지 않았어요.")
+    await send_portfolio(i, member, wallet)
 
 
 @tree.command(name="랭킹", description="모의투자: 서버 수익률 순위")
@@ -197,17 +249,16 @@ async def balance(i: discord.Interaction):
 async def ranking(i: discord.Interaction):
     await i.response.defer()
     wallets = bot.store.wallets(i.guild_id)
-    valued, missing = await value_holdings(bot.store.holdings(i.guild_id))
+    valued = await value_holdings(bot.store.holdings(i.guild_id))
     totals = {w["user"]: w["cash"] for w in wallets}
-    for r, value in valued:
+    for r, value, _ in valued:
         totals[r["user"]] += value
     rate = {w["user"]: (totals[w["user"]] / w["start"] - 1) * 100 for w in wallets}
     top = sorted(totals, key=lambda u: rate[u], reverse=True)[:10]
     lines = [f"**{n}.** <@{u}> · {money(totals[u])} ({rate[u]:+.2f}%)" for n, u in enumerate(top, 1)]
     embed = discord.Embed(title="모의투자 수익률 랭킹", color=RED,
                           description="\n".join(lines) or "아직 참가자가 없어요. `/매수`로 시작해 보세요.")
-    if missing:
-        embed.set_footer(text=f"{missing}종목은 시세를 받지 못해 매입가로 계산했어요")
+    embed.set_footer(text=missing_note(valued))
     await i.followup.send(embed=embed, allowed_mentions=NO_PING)
 
 
@@ -233,7 +284,7 @@ def describe_alert(a):
 
 @alerts.command(name="추가", description="목표가에 닿으면 한 번 알려줍니다")
 @app_commands.rename(stock="종목", target="목표가", place="받을곳")
-@app_commands.describe(stock="종목명, 종목코드, 미국 티커", target="한국 주식은 원, 미국 주식은 달러",
+@app_commands.describe(stock="종목명, 별명(삼전, 엔비), 종목코드, 미국 티커", target="한국 주식은 원, 미국 주식은 달러",
                        place="기본값은 이 채널")
 @app_commands.choices(place=[app_commands.Choice(name="이 채널", value="channel"),
                              app_commands.Choice(name="DM", value="dm")])

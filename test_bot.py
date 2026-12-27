@@ -29,7 +29,7 @@ def env(monkeypatch):
     prices = {"005930.KS": 50_000.0, "AAPL": 200.0, "KRW=X": 1400.0}
     stamp = pd.Timestamp("2026-12-24 10:00", tz="Asia/Seoul")
 
-    def fake(symbol, period):
+    def fake(symbol, period, interval):
         kr = symbol.endswith(".KS")
         kind = "CURRENCY" if symbol == "KRW=X" else "EQUITY"
         return frame(60 if period != "5d" else 5), {
@@ -64,9 +64,71 @@ def test_resolve(env):
     assert r("애플") == r("aapl") == "AAPL" and r("BRK.B") == "BRK-B"
     assert r("에코") == "247540.KQ"
     with pytest.raises(m.MarketError):
-        r("삼성")
-    with pytest.raises(m.MarketError):
         r("없는회사")
+
+
+def test_nicknames(env):
+    mk = b.bot.market
+    mk.set_listing({**LIST, "000660.KS": "SK하이닉스", "005380.KS": "현대차", "005387.KS": "현대차2우B",
+                    "034020.KS": "두산에너빌리티", "012450.KS": "한화에어로스페이스", "267270.KS": "HD건설기계",
+                    "272210.KS": "한화시스템", "042660.KS": "한화오션", "012330.KS": "현대모비스",
+                    "004170.KS": "신세계", "004990.KS": "롯데지주", "0000D0.KS": "KODEX SK하이닉스레버리지"})
+    r = lambda t: mk.resolve(t).symbol
+    for nick, symbol in {"쏙쓸": "SOXL", "속슬": "SOXL", "솔탑투": "0167A0.KS", "솔 탑투": "0167A0.KS",
+                         "삼전": "005930.KS", "하닉": "000660.KS", "하이닉스": "000660.KS", "현차": "005380.KS",
+                         "슨피": "SPY", "엔비": "NVDA", "티큐": "TQQQ", "슈드": "SCHD", "곱버스": "252670.KS"}.items():
+        assert r(nick) == symbol, nick
+    # 사전에 없는 줄임말
+    mk.set_listing({**{s: st.name for s, st in mk.stocks.items()}, "000720.KS": "현대건설", "047050.KS": "대우조선건설"})
+    assert r("대설") == "047050.KS"
+    assert r("두산빌리티") == "034020.KS" and r("신계") == "004170.KS" and r("롯지") == "004990.KS"
+    with pytest.raises(m.MarketError):  # 후보가 여럿이면 고르지 않음
+        r("한화")
+    with pytest.raises(m.MarketError):
+        r("가나다")
+    assert mk.suggest("쏙")[0][1] in ("$SOXL", "$SOXX")
+    assert mk.suggest("삼전")[0] == ("삼전 → 삼성전자 (005930)", "005930.KS")
+    for text in ("", "삼", "a", "S", "현대", "엔비", "&&"):
+        picks = mk.suggest(text)
+        assert len(picks) <= 25 and len({v for _, v in picks}) == len(picks)
+        for _, value in picks:
+            mk.resolve(value)
+
+
+def test_soft_aliases_do_not_collide():
+    seen = {}
+    for nick, target in {**m.KR_ALIASES, **m.US_ALIASES}.items():
+        assert seen.setdefault(m._soften(nick), target) == target, nick
+
+
+def test_period_buttons(env):
+    i = interaction()
+    run(b.price, i, "삼전", "1일")
+    sent = i.followup.send.call_args.kwargs
+    ids = [x.custom_id for x in sent["view"].children]
+    assert ids == [f"chart:005930.KS:{p}" for p in m.PERIODS]
+    i.edit_original_response = AsyncMock()
+
+    async def click():
+        match = b.ChartButton.__discord_ui_compiled_template__.fullmatch(ids[3])
+        item = await b.ChartButton.from_custom_id(i, None, match)
+        await item.callback(i)
+    asyncio.run(click())
+    edited = i.edit_original_response.call_args.kwargs
+    assert edited["attachments"] and edited["embed"].fields[-1].name == "1년 등락률"
+
+
+def test_portfolio(env):
+    run(b.buy, interaction(1), "삼전", "10")
+    run(b.buy, interaction(1), "애플", "1")
+    env["005930.KS"], env["AAPL"] = 55_000.0, 190.0
+    viewer = interaction(2)
+    run(b.portfolio, viewer, NS(id=1, display_name="영희"))
+    embed = viewer.followup.send.call_args.kwargs["embed"]
+    assert "영희" in embed.title and "+10.00%" in embed.description and "-5.00%" in embed.description
+    with pytest.raises(StoreError):
+        run(b.portfolio, viewer, None)
+    assert b.bot.store.find_wallet(9, 2) is None  # 보기만 해서는 참여자가 되지 않음
 
 
 def test_quote_prev_close(env):
@@ -125,8 +187,8 @@ def test_parse_qty():
 
 def test_commands(env):
     i = interaction()
-    run(b.price, i, "삼성전자", "3mo")
-    assert i.followup.send.call_args.kwargs["file"]
+    run(b.price, i, "삼성전자", "1년")
+    assert i.followup.send.call_args.kwargs["files"]
     run(b.buy, i, "삼성전자", "10")
     run(b.buy, i, "$AAPL", "2")
     assert b.bot.store.wallet(9, 1)["cash"] == 10_000_000 - 500_000 - 560_000
@@ -168,6 +230,6 @@ def test_others_cannot_delete_alert(env):
 
 def test_command_payloads():
     names = {c.name for c in b.tree.get_commands()}
-    assert names == {"시세", "매수", "매도", "잔고", "랭킹", "거래내역", "알림"}
+    assert names == {"시세", "매수", "매도", "잔고", "포트폴리오", "랭킹", "거래내역", "알림"}
     for c in b.tree.get_commands():
         assert c.to_dict(b.tree)
