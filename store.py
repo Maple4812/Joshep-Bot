@@ -43,6 +43,10 @@ class Store:
                             (guild, user, self.start_cash, self.start_cash))
         return self.db.execute("SELECT * FROM wallets WHERE guild=? AND user=?", (guild, user)).fetchone()
 
+    def find_wallet(self, guild, user):
+        """지갑을 새로 만들지 않고 찾습니다. 없으면 None."""
+        return self.db.execute("SELECT * FROM wallets WHERE guild=? AND user=?", (guild, user)).fetchone()
+
     def wallets(self, guild):
         return self.db.execute("SELECT * FROM wallets WHERE guild=?", (guild,)).fetchall()
 
