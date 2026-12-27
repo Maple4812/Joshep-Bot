@@ -1,0 +1,7 @@
+discord.py>=2.7,<3
+yfinance>=1.9,<2
+pandas>=2.2
+matplotlib>=3.9
+python-dotenv>=1.0
+finance-datareader>=0.9.200
+tzdata
